@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interactive Bézier Curve with Physics</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            overflow: hidden;
+            background: #0a0a0a;
+            font-family: 'Courier New', monospace;
+        }
+        
+        canvas {
+            display: block;
+        }
+        
+        #instructions {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0, 0, 0, 0.9);
+            padding: 30px;
+            border-radius: 12px;
+            border: 2px solid #00ffff;
+            color: #fff;
+            text-align: center;
+            max-width: 500px;
+            transition: opacity 0.3s;
+        }
+        
+        #instructions.hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+        
+        #instructions h2 {
+            color: #00ffff;
+            margin-top: 0;
+            margin-bottom: 15px;
+        }
+        
+        #instructions p {
+            margin-bottom: 15px;
+        }
+        
+        #legend {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            color: #fff;
+            font-size: 14px;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 15px;
+            border-radius: 8px;
+            line-height: 1.6;
+        }
+        
+        .legend-item {
+            margin-bottom: 5px;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="canvas"></canvas>
+    
+    <div id="instructions">
+        <h2>Interactive Bézier Curve</h2>
+        <p>Move your mouse to control the curve</p>
+        <p>Click and drag for stronger effect</p>
+        <p style="font-size: 14px; color: #888; margin-bottom: 0;">
+            The cyan curve responds with spring physics
+        </p>
+    </div>
+    
+    <div id="legend">
+        <div class="legend-item"><span style="color: #ff6b6b;">●</span> Fixed endpoints (P₀, P₃)</div>
+        <div class="legend-item"><span style="color: #4ecdc4;">●</span> <span style="color: #45b7d1;">●</span> Dynamic control points (P₁, P₂)</div>
+        <div class="legend-item"><span style="color: #00ffff;">―</span> Bézier curve path</div>
+        <div class="legend-item"><span style="color: #ff00ff;">―</span> Tangent vectors</div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const instructions = document.getElementById('instructions');
+        
+        // Set canvas size
+        const resize = () => {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            initPoints();
+        };
+        
+        window.addEventListener('resize', resize);
+        
+        // ============ MATH SECTION ============
+        
+        // Cubic Bézier curve evaluation: B(t) = (1-t)³P₀ + 3(1-t)²tP₁ + 3(1-t)t²P₂ + t³P₃
+        const bezier = (t, p0, p1, p2, p3) => {
+            const t2 = t * t;
+            const t3 = t2 * t;
+            const mt = 1 - t;
+            const mt2 = mt * mt;
+            const mt3 = mt2 * mt;
+            
+            return {
+                x: mt3 * p0.x + 3 * mt2 * t * p1.x + 3 * mt * t2 * p2.x + t3 * p3.x,
+                y: mt3 * p0.y + 3 * mt2 * t * p1.y + 3 * mt * t2 * p2.y + t3 * p3.y
+            };
+        };
+
+        // Derivative: B'(t) = 3(1-t)²(P₁-P₀) + 6(1-t)t(P₂-P₁) + 3t²(P₃-P₂)
+        const bezierDerivative = (t, p0, p1, p2, p3) => {
+            const t2 = t * t;
+            const mt = 1 - t;
+            const mt2 = mt * mt;
+            
+            return {
+                x: 3 * mt2 * (p1.x - p0.x) + 6 * mt * t * (p2.x - p1.x) + 3 * t2 * (p3.x - p2.x),
+                y: 3 * mt2 * (p1.y - p0.y) + 6 * mt * t * (p2.y - p1.y) + 3 * t2 * (p3.y - p2.y)
+            };
+        };
+
+        // Normalize vector
+        const normalize = (v) => {
+            const len = Math.sqrt(v.x * v.x + v.y * v.y);
+            return len > 0 ? { x: v.x / len, y: v.y / len } : { x: 0, y: 0 };
+        };
+
+        // ============ PHYSICS SECTION ============
+        
+        // Control points
+        let points = {};
+        
+        const initPoints = () => {
+            points = {
+                p0: { x: canvas.width * 0.2, y: canvas.height * 0.5 },
+                p1: { 
+                    x: canvas.width * 0.4, 
+                    y: canvas.height * 0.3,
+                    vx: 0, vy: 0,
+                    tx: canvas.width * 0.4, 
+                    ty: canvas.height * 0.3
+                },
+                p2: { 
+                    x: canvas.width * 0.6, 
+                    y: canvas.height * 0.7,
+                    vx: 0, vy: 0,
+                    tx: canvas.width * 0.6, 
+                    ty: canvas.height * 0.7
+                },
+                p3: { x: canvas.width * 0.8, y: canvas.height * 0.5 }
+            };
+        };
+
+        // Spring physics constants
+        const k = 0.15;        // Spring stiffness
+        const damping = 0.85;  // Damping factor
+        
+        // Apply spring-damper physics
+        const updatePhysics = (point, dt) => {
+            // acceleration = -k * (position - target) - damping * velocity
+            const ax = -k * (point.x - point.tx) - damping * point.vx;
+            const ay = -k * (point.y - point.ty) - damping * point.vy;
+            
+            // Update velocity
+            point.vx += ax * dt;
+            point.vy += ay * dt;
+            
+            // Update position
+            point.x += point.vx * dt;
+            point.y += point.vy * dt;
+        };
+
+        // ============ INPUT SECTION ============
+        
+        let mouseX = 0;
+        let mouseY = 0;
+        let mouseDown = false;
+
+        const handleMouseMove = (e) => {
+            const rect = canvas.getBoundingClientRect();
+            mouseX = e.clientX - rect.left;
+            mouseY = e.clientY - rect.top;
+            
+            if (!instructions.classList.contains('hidden')) {
+                instructions.classList.add('hidden');
+            }
+        };
+
+        const handleTouchMove = (e) => {
+            e.preventDefault();
+            const rect = canvas.getBoundingClientRect();
+            const touch = e.touches[0];
+            mouseX = touch.clientX - rect.left;
+            mouseY = touch.clientY - rect.top;
+            
+            if (!instructions.classList.contains('hidden')) {
+                instructions.classList.add('hidden');
+            }
+        };
+
+        canvas.addEventListener('mousemove', handleMouseMove);
+        canvas.addEventListener('mousedown', () => mouseDown = true);
+        canvas.addEventListener('mouseup', () => mouseDown = false);
+        canvas.addEventListener('touchmove', handleTouchMove, { passive: false });
+        canvas.addEventListener('touchstart', () => mouseDown = true);
+        canvas.addEventListener('touchend', () => mouseDown = false);
+
+        // ============ RENDERING SECTION ============
+        
+        const render = () => {
+            // Clear canvas
+            ctx.fillStyle = '#0a0a0a';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // Update control point targets based on mouse
+            const offsetX = (mouseX - canvas.width / 2) * 0.3;
+            const offsetY = (mouseY - canvas.height / 2) * 0.3;
+            
+            if (mouseDown) {
+                points.p1.tx = canvas.width * 0.4 + offsetX * 1.5;
+                points.p1.ty = canvas.height * 0.3 + offsetY * 1.5;
+                points.p2.tx = canvas.width * 0.6 - offsetX * 1.5;
+                points.p2.ty = canvas.height * 0.7 - offsetY * 1.5;
+            } else {
+                points.p1.tx = canvas.width * 0.4 + offsetX;
+                points.p1.ty = canvas.height * 0.3 + offsetY;
+                points.p2.tx = canvas.width * 0.6 - offsetX;
+                points.p2.ty = canvas.height * 0.7 - offsetY;
+            }
+
+            // Apply physics
+            const dt = 1;
+            updatePhysics(points.p1, dt);
+            updatePhysics(points.p2, dt);
+
+            // Draw control lines
+            ctx.strokeStyle = '#333';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([5, 5]);
+            ctx.beginPath();
+            ctx.moveTo(points.p0.x, points.p0.y);
+            ctx.lineTo(points.p1.x, points.p1.y);
+            ctx.lineTo(points.p2.x, points.p2.y);
+            ctx.lineTo(points.p3.x, points.p3.y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            // Draw Bézier curve
+            ctx.strokeStyle = '#00ffff';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            
+            const step = 0.01;
+            let firstPoint = true;
+            
+            for (let t = 0; t <= 1; t += step) {
+                const point = bezier(t, points.p0, points.p1, points.p2, points.p3);
+                
+                if (firstPoint) {
+                    ctx.moveTo(point.x, point.y);
+                    firstPoint = false;
+                } else {
+                    ctx.lineTo(point.x, point.y);
+                }
+            }
+            ctx.stroke();
+
+            // Draw tangent lines at intervals
+            ctx.strokeStyle = '#ff00ff';
+            ctx.lineWidth = 2;
+            const tangentLength = 40;
+            
+            for (let t = 0.1; t <= 0.9; t += 0.2) {
+                const point = bezier(t, points.p0, points.p1, points.p2, points.p3);
+                const deriv = bezierDerivative(t, points.p0, points.p1, points.p2, points.p3);
+                const norm = normalize(deriv);
+                
+                ctx.beginPath();
+                ctx.moveTo(point.x - norm.x * tangentLength / 2, point.y - norm.y * tangentLength / 2);
+                ctx.lineTo(point.x + norm.x * tangentLength / 2, point.y + norm.y * tangentLength / 2);
+                ctx.stroke();
+                
+                // Draw small circle at tangent point
+                ctx.fillStyle = '#ff00ff';
+                ctx.beginPath();
+                ctx.arc(point.x, point.y, 3, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // Draw control points
+            const drawPoint = (p, color, radius) => {
+                ctx.fillStyle = color;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+                ctx.fill();
+                
+                ctx.strokeStyle = '#fff';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+            };
+
+            drawPoint(points.p0, '#ff6b6b', 8);
+            drawPoint(points.p1, '#4ecdc4', 8);
+            drawPoint(points.p2, '#45b7d1', 8);
+            drawPoint(points.p3, '#ff6b6b', 8);
+
+            // Draw mouse indicator
+            if (!mouseDown && mouseX > 0) {
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.arc(mouseX, mouseY, 20, 0, Math.PI * 2);
+                ctx.stroke();
+            }
+
+            requestAnimationFrame(render);
+        };
+
+        // Initialize and start
+        resize();
+        mouseX = canvas.width / 2;
+        mouseY = canvas.height / 2;
+        render();
+    </script>
+</body>
+</html>
